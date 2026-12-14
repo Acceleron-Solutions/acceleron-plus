@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { formatCurrency, formatDate } from "@/lib/utils";
-import { Card, StatCard } from "@/components/ui/Card";
+import { StatCard } from "@/components/ui/Card";
 import { ColorBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
-import { todayISO, todayPlusISO } from "@/lib/dates";
+import { todayISO, todayPlusISO, toDateInput } from "@/lib/dates";
 
 interface Invoice {
   id: string;
@@ -25,25 +25,57 @@ interface Invoice {
   created_at: string;
 }
 
+interface BillingSummary {
+  orderValue: number;
+  pmtInvoicesNet: number;
+  zohoInvoicedAmount: number;
+  invoicedAmount: number;
+  balanceAmount: number;
+}
+
 interface Props {
   projectId: string;
   projectCode: string;
   clientName?: string;
+  orderValue?: number;
+  canManage?: boolean;
+  onBillingChange?: (summary: { invoicedAmount: number; balanceAmount: number }) => void;
 }
 
-export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
+function defaultInvoiceNumber() {
+  const year = new Date().getFullYear();
+  return `INV-${year}-${String(Math.floor(Math.random() * 900) + 100)}`;
+}
+
+export function InvoicesTab({
+  projectId,
+  projectCode,
+  clientName,
+  orderValue = 0,
+  canManage = true,
+  onBillingChange,
+}: Props) {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [summary, setSummary] = useState<BillingSummary | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Modal State
+  // Create / Edit Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Delete Confirmation Modal State
+  const [deletingInvoice, setDeletingInvoice] = useState<Invoice | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
   // Form State
-  const [invoiceNumber, setInvoiceNumber] = useState(`INV-2026-00${Math.floor(Math.random() * 90) + 10}`);
-  const [formClientName, setFormClientName] = useState(clientName || "Global Tech Inc.");
-  const [amountInr, setAmountInr] = useState("250000");
+  const [invoiceNumber, setInvoiceNumber] = useState(defaultInvoiceNumber);
+  const [formClientName, setFormClientName] = useState(clientName || "");
+  const [amountInr, setAmountInr] = useState("");
+  const [gstPercent, setGstPercent] = useState("18");
+  const [status, setStatus] = useState<"draft" | "sent" | "paid" | "overdue">("sent");
   const [issueDate, setIssueDate] = useState(todayISO());
   const [dueDate, setDueDate] = useState(todayPlusISO(30));
   const [notes, setNotes] = useState("");
@@ -53,59 +85,124 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const fetchInvoices = async () => {
+  const applySummary = useCallback(
+    (nextSummary?: BillingSummary | null) => {
+      if (!nextSummary) return;
+      setSummary(nextSummary);
+      onBillingChange?.({
+        invoicedAmount: nextSummary.invoicedAmount,
+        balanceAmount: nextSummary.balanceAmount,
+      });
+    },
+    [onBillingChange]
+  );
+
+  const fetchInvoices = useCallback(async () => {
     try {
-      const res = await fetch(`/api/pmt/projects/${projectCode || projectId}/invoices`);
+      const res = await fetch(`/api/pmt/projects/${projectCode || projectId}/invoices`, {
+        cache: "no-store",
+      });
       if (res.ok) {
         const json = await res.json();
         setInvoices(json.data || []);
+        if (json.summary) {
+          applySummary(json.summary);
+        }
       }
     } catch (err) {
       console.error("Failed to load invoices", err);
     } finally {
       setLoading(false);
     }
-  };
+  }, [projectId, projectCode, applySummary]);
 
   useEffect(() => {
     fetchInvoices();
-  }, [projectId, projectCode]);
+  }, [fetchInvoices]);
 
-  const handleCreateInvoice = async (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingInvoice(null);
+    setFormError(null);
+    setInvoiceNumber(defaultInvoiceNumber());
+    setFormClientName(clientName || "");
+    setAmountInr("");
+    setGstPercent("18");
+    setStatus("sent");
+    setIssueDate(todayISO());
+    setDueDate(todayPlusISO(30));
+    setNotes("");
+    setIsModalOpen(true);
+  };
+
+  const openEditModal = (inv: Invoice) => {
+    const base = parseFloat(inv.amount_inr) || 0;
+    const tax = parseFloat(inv.tax_amount_inr) || 0;
+    const derivedRate = base > 0 ? Math.round((tax / base) * 10000) / 100 : 18;
+
+    setEditingInvoice(inv);
+    setFormError(null);
+    setInvoiceNumber(inv.invoice_number);
+    setFormClientName(inv.client_name);
+    setAmountInr(String(base));
+    setGstPercent(String(derivedRate));
+    setStatus(inv.status);
+    setIssueDate(toDateInput(inv.issue_date) || todayISO());
+    setDueDate(toDateInput(inv.due_date) || todayPlusISO(30));
+    setNotes(inv.notes || "");
+    setIsModalOpen(true);
+  };
+
+  const handleSaveInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
+    const base = parseFloat(amountInr);
+    if (!invoiceNumber.trim() || !formClientName.trim() || !Number.isFinite(base) || base <= 0) {
+      setFormError("Please enter an invoice number, client name, and a positive taxable amount.");
+      return;
+    }
+
+    const rate = parseFloat(gstPercent);
+    const effectiveRate = Number.isFinite(rate) && rate >= 0 ? rate : 0;
+    const tax = Math.round(base * (effectiveRate / 100) * 100) / 100;
+    const total = Math.round((base + tax) * 100) / 100;
+
     setIsSubmitting(true);
     try {
-      const base = parseFloat(amountInr) || 0;
-      const tax = base * 0.18;
-      const total = base + tax;
-
+      const isEdit = Boolean(editingInvoice);
       const res = await fetch(`/api/pmt/projects/${projectCode || projectId}/invoices`, {
-        method: "POST",
+        method: isEdit ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          invoice_number: invoiceNumber,
-          client_name: formClientName,
+          ...(isEdit ? { invoiceId: editingInvoice!.id } : {}),
+          invoice_number: invoiceNumber.trim(),
+          client_name: formClientName.trim(),
           amount_inr: base,
           tax_amount_inr: tax,
           total_amount_inr: total,
           issue_date: issueDate,
           due_date: dueDate,
-          status: "sent",
-          notes,
+          status,
+          notes: notes.trim(),
         }),
       });
 
+      const json = await res.json().catch(() => ({}));
       if (res.ok) {
-        showToast(`Invoice ${invoiceNumber} created and dispatched!`);
+        showToast(
+          isEdit
+            ? `Invoice ${invoiceNumber.trim()} updated!`
+            : `Invoice ${invoiceNumber.trim()} created!`
+        );
         setIsModalOpen(false);
-        setNotes("");
-        setInvoiceNumber(`INV-2026-00${Math.floor(Math.random() * 90) + 10}`);
+        setEditingInvoice(null);
+        if (json.summary) applySummary(json.summary);
         await fetchInvoices();
       } else {
-        alert("Failed to create invoice");
+        setFormError(json.error || `Failed to ${isEdit ? "update" : "create"} invoice.`);
       }
     } catch (err: any) {
-      alert("Error: " + err.message);
+      setFormError(err?.message || "Unexpected error saving invoice.");
     } finally {
       setIsSubmitting(false);
     }
@@ -122,24 +219,68 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
         }),
       });
 
+      const json = await res.json().catch(() => ({}));
       if (res.ok) {
         showToast(`Invoice ${inv.invoice_number} marked as Paid!`);
+        if (json.summary) applySummary(json.summary);
         await fetchInvoices();
+      } else {
+        alert(json.error || "Failed to update invoice.");
       }
     } catch (err: any) {
       alert("Error updating invoice: " + err.message);
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!deletingInvoice) return;
+    setIsDeleting(true);
+    try {
+      const res = await fetch(
+        `/api/pmt/projects/${projectCode || projectId}/invoices?invoiceId=${encodeURIComponent(deletingInvoice.id)}`,
+        { method: "DELETE" }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(`Invoice ${deletingInvoice.invoice_number} deleted.`);
+        setDeletingInvoice(null);
+        if (json.summary) applySummary(json.summary);
+        await fetchInvoices();
+      } else {
+        alert(json.error || "Failed to delete invoice.");
+      }
+    } catch (err: any) {
+      alert("Error deleting invoice: " + err.message);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   // Financial KPIs
-  const totalBilled = invoices.reduce((acc, i) => acc + (parseFloat(i.total_amount_inr) || 0), 0);
-  const totalPaid = invoices
+  const pmtTaxableTotal = invoices.reduce((acc, i) => acc + (parseFloat(i.amount_inr) || 0), 0);
+  const totalBilledIncGst = invoices.reduce((acc, i) => acc + (parseFloat(i.total_amount_inr) || 0), 0);
+  const totalPaidIncGst = invoices
     .filter((i) => i.status === "paid")
     .reduce((acc, i) => acc + (parseFloat(i.total_amount_inr) || 0), 0);
-  const totalPending = totalBilled - totalPaid;
+  const totalPendingIncGst = totalBilledIncGst - totalPaidIncGst;
 
-  const getStatusBadge = (status: string) => {
-    switch (status) {
+  const effectiveOrderValue = summary ? summary.orderValue : Number(orderValue || 0);
+  const effectiveInvoicedExclGst = summary ? summary.invoicedAmount : pmtTaxableTotal;
+  const effectiveRemainingBalance = summary
+    ? summary.balanceAmount
+    : Math.round((effectiveOrderValue - effectiveInvoicedExclGst) * 100) / 100;
+
+  // Live preview inside modal
+  const formBaseNum = parseFloat(amountInr) || 0;
+  const formRateNum = Number.isFinite(parseFloat(gstPercent)) && parseFloat(gstPercent) >= 0 ? parseFloat(gstPercent) : 0;
+  const formTaxNum = Math.round(formBaseNum * (formRateNum / 100) * 100) / 100;
+  const formTotalNum = Math.round((formBaseNum + formTaxNum) * 100) / 100;
+  const editingPrevBase = editingInvoice ? parseFloat(editingInvoice.amount_inr) || 0 : 0;
+  const projectedRemaining =
+    Math.round((effectiveRemainingBalance + editingPrevBase - formBaseNum) * 100) / 100;
+
+  const getStatusBadge = (st: string) => {
+    switch (st) {
       case "paid":
         return <ColorBadge colorClass="bg-emerald-50 text-emerald-700 border border-emerald-200">PAID</ColorBadge>;
       case "sent":
@@ -166,31 +307,58 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
       )}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
-          label="Total Billed"
-          value={formatCurrency(totalBilled)}
+          label="Order Value (Excl. GST)"
+          value={formatCurrency(effectiveOrderValue)}
+          hint="Contract value before tax"
           icon={
             <svg className="w-5 h-5 text-navy-600" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M4 4a2 2 0 00-2 2v1h16V6a2 2 0 00-2-2H4z" />
+              <path fillRule="evenodd" d="M18 9H2v5a2 2 0 002 2h12a2 2 0 002-2V9zM4 13a1 1 0 011-1h1a1 1 0 110 2H5a1 1 0 01-1-1zm5-1a1 1 0 100 2h1a1 1 0 100-2H9z" clipRule="evenodd" />
+            </svg>
+          }
+        />
+        <StatCard
+          label="Invoiced (Excl. GST)"
+          value={formatCurrency(effectiveInvoicedExclGst)}
+          hint={
+            summary && summary.zohoInvoicedAmount > 0
+              ? `Inc. GST (PMT): ${formatCurrency(totalBilledIncGst)} · Prior SO: ${formatCurrency(summary.zohoInvoicedAmount)}`
+              : `Total Inc. GST: ${formatCurrency(totalBilledIncGst)}`
+          }
+          icon={
+            <svg className="w-5 h-5 text-blue-600" viewBox="0 0 20 20" fill="currentColor">
               <path fillRule="evenodd" d="M4 4a2 2 0 00-2 2v4a2 2 0 002 2V6h10a2 2 0 00-2-2H4zm2 6a2 2 0 012-2h8a2 2 0 012 2v4a2 2 0 01-2 2H8a2 2 0 01-2-2v-4zm6 4a2 2 0 100-4 2 2 0 000 4z" clipRule="evenodd" />
             </svg>
           }
         />
         <StatCard
-          label="Collected / Paid"
-          value={formatCurrency(totalPaid)}
+          label="Remaining Balance"
+          value={formatCurrency(effectiveRemainingBalance)}
+          tone={effectiveRemainingBalance < 0 ? "critical" : "default"}
+          hint={
+            effectiveRemainingBalance < 0
+              ? "Over-billed (Order Value − Excl. GST)"
+              : "Order Value − Invoiced (Excl. GST)"
+          }
           icon={
-            <svg className="w-5 h-5 text-emerald-600" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
+            <svg
+              className={`w-5 h-5 ${effectiveRemainingBalance < 0 ? "text-rose-600" : "text-amber-500"}`}
+              viewBox="0 0 20 20"
+              fill="currentColor"
+            >
+              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clipRule="evenodd" />
             </svg>
           }
         />
         <StatCard
-          label="Outstanding Balance"
-          value={formatCurrency(totalPending)}
+          label="Collected / Paid"
+          value={formatCurrency(totalPaidIncGst)}
+          hint={`Pending (Inc. GST): ${formatCurrency(totalPendingIncGst)}`}
           icon={
-            <svg className="w-5 h-5 text-amber-500" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clipRule="evenodd" />
+            <svg className="w-5 h-5 text-emerald-600" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
             </svg>
           }
         />
@@ -198,17 +366,21 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
 
       {/* Invoices List Header & Action */}
       <div className="bg-white rounded-xl border border-navy-500/10 shadow-sm overflow-hidden">
-        <div className="bg-navy-50/50 px-5 py-4 border-b border-navy-500/10 flex items-center justify-between">
+        <div className="bg-navy-50/50 px-5 py-4 border-b border-navy-500/10 flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <h3 className="font-bold text-navy-900">Project Billing & Milestone Invoices</h3>
-            <p className="text-xs text-navy-500">Track dispatched client tax invoices and payments</p>
+            <h3 className="font-bold text-navy-900">Project Billing &amp; Milestone Invoices</h3>
+            <p className="text-xs text-navy-500">
+              Taxable amounts (without GST/tax) are deducted from Order Value to compute Remaining Balance.
+            </p>
           </div>
-          <Button size="sm" onClick={() => setIsModalOpen(true)}>
-            <svg className="w-4 h-4 mr-1.5" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clipRule="evenodd" />
-            </svg>
-            Create Invoice
-          </Button>
+          {canManage && (
+            <Button size="sm" onClick={openCreateModal}>
+              <svg className="w-4 h-4 mr-1.5" viewBox="0 0 20 20" fill="currentColor">
+                <path fillRule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clipRule="evenodd" />
+              </svg>
+              Create Invoice
+            </Button>
+          )}
         </div>
 
         <div className="overflow-x-auto">
@@ -219,23 +391,24 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
                 <th className="px-5 py-3">Client</th>
                 <th className="px-5 py-3">Issue Date</th>
                 <th className="px-5 py-3">Due Date</th>
-                <th className="px-5 py-3 text-right">Taxable (INR)</th>
+                <th className="px-5 py-3 text-right">Taxable (Excl. GST)</th>
+                <th className="px-5 py-3 text-right">GST</th>
                 <th className="px-5 py-3 text-right">Total (Inc. GST)</th>
                 <th className="px-5 py-3">Status</th>
-                <th className="px-5 py-3 text-right">Actions</th>
+                {canManage && <th className="px-5 py-3 text-right">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-100">
               {invoices.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-navy-400">
+                  <td colSpan={canManage ? 9 : 8} className="px-5 py-10 text-center text-navy-400">
                     No invoices recorded for this project yet.
                   </td>
                 </tr>
               ) : (
                 invoices.map((inv) => (
                   <tr key={inv.id} className="hover:bg-neutral-50/60 transition-colors">
-                    <td className="px-5 py-4 font-mono font-bold text-navy-900">
+                    <td className="px-5 py-4 font-mono font-bold text-navy-900 whitespace-nowrap">
                       {inv.invoice_number}
                     </td>
                     <td className="px-5 py-4 font-medium text-navy-800">
@@ -250,29 +423,50 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
                     <td className="px-5 py-4 tabular-nums text-navy-600 text-xs whitespace-nowrap">
                       {formatDate(inv.due_date)}
                     </td>
-                    <td className="px-5 py-4 text-right tabular-nums text-navy-700 font-medium">
+                    <td className="px-5 py-4 text-right tabular-nums text-navy-800 font-semibold whitespace-nowrap">
                       {formatCurrency(parseFloat(inv.amount_inr))}
                     </td>
-                    <td className="px-5 py-4 text-right tabular-nums text-navy-900 font-bold">
+                    <td className="px-5 py-4 text-right tabular-nums text-navy-500 text-xs whitespace-nowrap">
+                      {formatCurrency(parseFloat(inv.tax_amount_inr || "0"))}
+                    </td>
+                    <td className="px-5 py-4 text-right tabular-nums text-navy-900 font-bold whitespace-nowrap">
                       {formatCurrency(parseFloat(inv.total_amount_inr))}
                     </td>
                     <td className="px-5 py-4 whitespace-nowrap">
                       {getStatusBadge(inv.status)}
-                    </td>
-                    <td className="px-5 py-4 text-right whitespace-nowrap">
-                      {inv.status !== "paid" ? (
-                        <button
-                          onClick={() => handleMarkAsPaid(inv)}
-                          className="px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors"
-                        >
-                          Mark Paid
-                        </button>
-                      ) : (
-                        <span className="text-xs text-navy-400 italic">
-                          Paid {inv.paid_at ? formatDate(inv.paid_at) : ""}
-                        </span>
+                      {inv.status === "paid" && inv.paid_at && (
+                        <p className="text-[10px] text-navy-400 mt-0.5">{formatDate(inv.paid_at)}</p>
                       )}
                     </td>
+                    {canManage && (
+                      <td className="px-5 py-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {inv.status !== "paid" && (
+                            <button
+                              type="button"
+                              onClick={() => handleMarkAsPaid(inv)}
+                              className="px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+                            >
+                              Mark Paid
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(inv)}
+                            className="px-2.5 py-1 text-xs font-semibold text-navy-700 bg-neutral-50 border border-neutral-200 rounded-lg hover:bg-neutral-100 transition-colors cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingInvoice(inv)}
+                            className="px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 transition-colors cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -281,23 +475,47 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
         </div>
       </div>
 
-      {/* Create Invoice Modal */}
+      {/* Create / Edit Invoice Modal */}
       <Modal
         isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        title="Generate Milestone Tax Invoice"
+        onClose={() => {
+          setIsModalOpen(false);
+          setEditingInvoice(null);
+          setFormError(null);
+        }}
+        title={editingInvoice ? `Edit Invoice ${editingInvoice.invoice_number}` : "Generate Milestone Tax Invoice"}
         footer={
           <div className="flex justify-end gap-2 w-full">
-            <Button variant="secondary" size="sm" onClick={() => setIsModalOpen(false)}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setIsModalOpen(false);
+                setEditingInvoice(null);
+                setFormError(null);
+              }}
+            >
               Cancel
             </Button>
-            <Button size="sm" onClick={handleCreateInvoice} disabled={isSubmitting}>
-              {isSubmitting ? "Generating..." : "Generate & Dispatch"}
+            <Button size="sm" onClick={handleSaveInvoice} disabled={isSubmitting}>
+              {isSubmitting
+                ? editingInvoice
+                  ? "Saving..."
+                  : "Generating..."
+                : editingInvoice
+                  ? "Save Changes"
+                  : "Generate & Dispatch"}
             </Button>
           </div>
         }
       >
-        <form onSubmit={handleCreateInvoice} className="space-y-4">
+        <form onSubmit={handleSaveInvoice} className="space-y-4">
+          {formError && (
+            <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 font-medium">
+              {formError}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
@@ -325,25 +543,79 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
-              Taxable Amount (INR) *
-            </label>
-            <input
-              type="number"
-              step="1000"
-              value={amountInr}
-              onChange={(e) => setAmountInr(e.target.value)}
-              required
-              className="w-full text-sm border border-neutral-200 rounded-lg px-3 py-2 text-navy-900 focus:outline-none focus:ring-2 focus:ring-navy-700/20"
-            />
-            <div className="flex items-center justify-between text-xs text-navy-500 mt-1 bg-neutral-50 p-2 rounded">
-              <span>GST (18%): {formatCurrency((parseFloat(amountInr) || 0) * 0.18)}</span>
-              <span className="font-bold text-navy-900">Total: {formatCurrency((parseFloat(amountInr) || 0) * 1.18)}</span>
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2">
+              <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
+                Taxable Amount (Excl. GST, INR) *
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={amountInr}
+                onChange={(e) => setAmountInr(e.target.value)}
+                placeholder="e.g. 250000"
+                required
+                className="w-full text-sm border border-neutral-200 rounded-lg px-3 py-2 text-navy-900 focus:outline-none focus:ring-2 focus:ring-navy-700/20"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
+                GST (%)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                max="100"
+                value={gstPercent}
+                onChange={(e) => setGstPercent(e.target.value)}
+                className="w-full text-sm border border-neutral-200 rounded-lg px-3 py-2 text-navy-900 focus:outline-none focus:ring-2 focus:ring-navy-700/20"
+              />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1.5 text-xs bg-neutral-50 border border-neutral-200/80 p-3 rounded-lg">
+            <div className="flex items-center justify-between text-navy-600">
+              <span>GST ({formRateNum}%):</span>
+              <span className="tabular-nums font-medium">{formatCurrency(formTaxNum)}</span>
+            </div>
+            <div className="flex items-center justify-between text-navy-900 font-bold">
+              <span>Total Invoice (Inc. GST):</span>
+              <span className="tabular-nums">{formatCurrency(formTotalNum)}</span>
+            </div>
+            <div className="border-t border-neutral-200 pt-1.5 mt-1.5 flex items-center justify-between text-navy-600">
+              <span>Deducted from Order Value (Excl. GST):</span>
+              <span className="tabular-nums font-semibold text-navy-900">{formatCurrency(formBaseNum)}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-navy-600">Projected Remaining Balance:</span>
+              <span
+                className={`tabular-nums font-bold ${
+                  projectedRemaining < 0 ? "text-rose-600" : "text-emerald-700"
+                }`}
+              >
+                {formatCurrency(projectedRemaining)}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
+                Status
+              </label>
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value as "draft" | "sent" | "paid" | "overdue")}
+                className="w-full text-sm border border-neutral-200 rounded-lg px-3 py-2 text-navy-900 bg-white focus:outline-none focus:ring-2 focus:ring-navy-700/20"
+              >
+                <option value="draft">Draft</option>
+                <option value="sent">Dispatched</option>
+                <option value="paid">Paid</option>
+                <option value="overdue">Overdue</option>
+              </select>
+            </div>
             <div>
               <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
                 Issue Date *
@@ -358,7 +630,7 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
             </div>
             <div>
               <label className="block text-xs font-semibold text-navy-700 uppercase tracking-wider mb-1">
-                Payment Due Date *
+                Due Date *
               </label>
               <input
                 type="date"
@@ -383,6 +655,61 @@ export function InvoicesTab({ projectId, projectCode, clientName }: Props) {
             />
           </div>
         </form>
+      </Modal>
+
+      {/* Delete Confirmation Modal */}
+      <Modal
+        isOpen={Boolean(deletingInvoice)}
+        onClose={() => !isDeleting && setDeletingInvoice(null)}
+        title="Delete Invoice"
+        footer={
+          <div className="flex justify-end gap-2 w-full">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isDeleting}
+              onClick={() => setDeletingInvoice(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={isDeleting}
+              onClick={handleConfirmDelete}
+              className="bg-rose-600 hover:bg-rose-700 text-white"
+            >
+              {isDeleting ? "Deleting..." : "Delete Invoice"}
+            </Button>
+          </div>
+        }
+      >
+        {deletingInvoice && (
+          <div className="space-y-3 text-sm text-navy-700">
+            <p>
+              Are you sure you want to permanently delete invoice{" "}
+              <strong className="font-mono text-navy-900">{deletingInvoice.invoice_number}</strong>?
+            </p>
+            <div className="rounded-lg bg-neutral-50 border border-neutral-200 p-3 text-xs space-y-1">
+              <div className="flex justify-between">
+                <span className="text-navy-500">Taxable Amount (Excl. GST):</span>
+                <span className="font-semibold text-navy-900">
+                  {formatCurrency(parseFloat(deletingInvoice.amount_inr))}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-navy-500">Total (Inc. GST):</span>
+                <span className="font-semibold text-navy-900">
+                  {formatCurrency(parseFloat(deletingInvoice.total_amount_inr))}
+                </span>
+              </div>
+            </div>
+            <p className="text-xs text-navy-500">
+              Deleting this invoice will automatically add{" "}
+              <strong>{formatCurrency(parseFloat(deletingInvoice.amount_inr))}</strong> back to the
+              project&apos;s Remaining Balance.
+            </p>
+          </div>
+        )}
       </Modal>
     </div>
   );

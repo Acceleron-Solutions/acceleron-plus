@@ -197,7 +197,7 @@ export async function GET(req: Request) {
         overdueCount: 0,
       };
       cur.count += 1;
-      if (inv.status !== "cancelled") cur.invoiced += inv.totalAmount;
+      if (inv.status !== "cancelled") cur.invoiced += inv.baseAmount;
       if (inv.status === "paid") {
         cur.paidCount += 1;
         cur.paidAmt += inv.totalAmount;
@@ -347,7 +347,7 @@ export async function GET(req: Request) {
       { header: "PO Details", key: "po", width: 24 },
       { header: "Sales Order Ref", key: "so_ref", width: 18 },
       { header: "Order Value (INR)", key: "order_val", width: 18 },
-      { header: "Invoiced Amount (INR)", key: "invoiced_amt", width: 20 },
+      { header: "Invoiced (Excl. GST, INR)", key: "invoiced_amt", width: 22 },
       { header: "Remaining Balance (INR)", key: "balance_amt", width: 22 },
       { header: "Billing %", key: "billing_pct", width: 12 },
       { header: "Invoices Count", key: "inv_count", width: 14 },
@@ -368,7 +368,7 @@ export async function GET(req: Request) {
       const invAgg = invAggByProj.get(pid);
       const soAgg = soAggByProj.get(pid);
       const orderVal = Number(p.budget_inr ?? soAgg?.amount ?? 0);
-      const invoicedAmt = Math.max(invAgg?.invoiced ?? 0, soAgg?.invoiced ?? 0);
+      const invoicedAmt = (invAgg?.invoiced ?? 0) + (soAgg?.invoiced ?? 0);
       const balanceAmt = orderVal - invoicedAmt;
       const billingPct = orderVal > 0 ? Math.round((invoicedAmt / orderVal) * 100) : 0;
 

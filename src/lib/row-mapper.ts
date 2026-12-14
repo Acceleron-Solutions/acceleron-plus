@@ -135,19 +135,26 @@ export function mapProjectRow(row: any, userMap?: Map<string, User>): Project {
   }
   p.totalOrderValueInr = Number(p.budgetInr || 0);
 
-  if (row.balance_amount !== undefined && row.balance_amount !== null) {
-    p.balanceAmount = Number(row.balance_amount);
-  } else if (
-    row.invoiced_amount !== undefined &&
-    row.invoiced_amount !== null &&
-    p.budgetInr !== undefined &&
-    p.budgetInr !== null
-  ) {
-    p.balanceAmount = Number(p.budgetInr) - Number(row.invoiced_amount);
-  }
+  const budgetVal = p.budgetInr !== undefined && p.budgetInr !== null ? Number(p.budgetInr) : null;
+  const invoicedVal =
+    row.invoiced_amount !== undefined && row.invoiced_amount !== null ? Number(row.invoiced_amount) : 0;
 
   if (row.invoiced_amount !== undefined && row.invoiced_amount !== null) {
-    p.invoicedAmount = Number(row.invoiced_amount);
+    p.invoicedAmount = invoicedVal;
+  }
+
+  if (budgetVal !== null && Number.isFinite(budgetVal)) {
+    if (
+      row.balance_amount !== undefined &&
+      row.balance_amount !== null &&
+      (invoicedVal > 0 || Number(row.balance_amount) !== 0)
+    ) {
+      p.balanceAmount = Number(row.balance_amount);
+    } else {
+      p.balanceAmount = Math.round((budgetVal - invoicedVal) * 100) / 100;
+    }
+  } else if (row.balance_amount !== undefined && row.balance_amount !== null) {
+    p.balanceAmount = Number(row.balance_amount);
   }
 
   if (p.budgetInr !== undefined && p.budgetInr !== null) {

@@ -1,6 +1,7 @@
 import { projectDb, itsmDb } from "./db.ts";
 import { saveDocument } from "./document-storage.ts";
 import { round2 } from "./costing.ts";
+import { recalculateProjectBillingBalance } from "./project-billing.ts";
 
 export interface ChangeRequestAssignee {
   id?: string;
@@ -185,6 +186,8 @@ export async function reconcileProjectOrderValue(projectId: string): Promise<{
       initial_order_value_inr: initialOrderValueInr,
       updated_at: new Date(),
     });
+
+  await recalculateProjectBillingBalance(projectId, true).catch(() => {});
 
   return {
     initialOrderValueInr,

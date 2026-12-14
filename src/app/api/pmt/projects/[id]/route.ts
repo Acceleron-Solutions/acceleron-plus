@@ -10,6 +10,7 @@ import { parseAllocationPeriods, plannedCostFor } from "@/lib/staffing";
 import { todayIST } from "@/lib/allocations";
 import type { Project } from "@/lib/types";
 import { notifyAsync, events } from "@/lib/notifications";
+import { recalculateProjectBillingBalance } from "@/lib/project-billing";
 
 /** Budget and margin are project finance: only the named PM and admins see them. */
 function redactFinancials(project: Project, canSeeMoney: boolean): Project {
@@ -245,6 +246,9 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
 
     if (Object.keys(projectUpdate).length > 1) {
       await projectDb("projects").where("id", projectId).update(projectUpdate);
+      if (touchesBudget) {
+        await recalculateProjectBillingBalance(projectId, true);
+      }
     }
 
     // Keep active team member allocations in sync when the project's timeline changes.

@@ -921,6 +921,7 @@ export function ProjectDetailClient({
                       ...prev,
                       budgetInr: newOv,
                       totalOrderValueInr: newOv,
+                      balanceAmount: Math.round((newOv - Number(prev.invoicedAmount || 0)) * 100) / 100,
                       ...(newCrVal !== undefined ? { crValueInr: newCrVal } : {}),
                       ...(newInitVal !== undefined ? { initialOrderValueInr: newInitVal } : {}),
                     }));
@@ -934,6 +935,15 @@ export function ProjectDetailClient({
                   projectId={project.id}
                   projectCode={project.code}
                   clientName={project.clientCompanyName}
+                  orderValue={Number(project.budgetInr || 0)}
+                  canManage={permissions.canManageInvoices}
+                  onBillingChange={({ invoicedAmount, balanceAmount }) => {
+                    setProject((prev) => ({
+                      ...prev,
+                      invoicedAmount,
+                      balanceAmount,
+                    }));
+                  }}
                 />
               );
             case "notifications":
