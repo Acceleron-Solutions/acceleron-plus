@@ -414,6 +414,28 @@ export function SalesOrdersClient() {
             variant="secondary"
             size="sm"
             onClick={async () => {
+              const res = await fetch("/api/reports/projects/export?format=xlsx", { cache: "no-store" });
+              if (!res.ok) return;
+              const blob = await res.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `projects_master_report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            className="h-10 text-xs font-semibold gap-2"
+          >
+            <svg className="w-4 h-4 text-indigo-700" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M4 16v1a2 2 0 002 2h8a2 2 0 002-2v-1M7 10l3 3m0 0l3-3m-3 3V3" />
+            </svg>
+            Projects Master Report (Excel)
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={async () => {
               const res = await fetch("/api/reports/billing/export?format=xlsx", { cache: "no-store" });
               if (!res.ok) return;
               const blob = await res.blob();

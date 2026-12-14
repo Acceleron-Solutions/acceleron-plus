@@ -16,6 +16,7 @@ import {
   ARINDAM_HARI_EMAIL,
   ARINDAM_HARI_USER_ID,
   ARINDAM_HARI_EMP_ID,
+  ANISH_BAGCHI_EMAIL,
 } from "./salary-auth-check";
 
 export {
@@ -23,6 +24,7 @@ export {
   ARINDAM_HARI_EMAIL,
   ARINDAM_HARI_USER_ID,
   ARINDAM_HARI_EMP_ID,
+  ANISH_BAGCHI_EMAIL,
 };
 
 export type SalaryAuthResult =
@@ -47,7 +49,7 @@ export async function requireSalaryManager(): Promise<SalaryAuthResult> {
       response: NextResponse.json(
         {
           success: false,
-          error: "Access Denied: Only Arindam Hari is authorized to view or manage individual employee salaries.",
+          error: "Access Denied: Only Arindam Hari and Anish Bagchi are authorized to view or manage individual employee salaries.",
         },
         { status: 403 }
       ),

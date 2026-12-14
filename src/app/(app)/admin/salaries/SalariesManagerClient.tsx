@@ -357,7 +357,7 @@ export function SalariesManagerClient({ currentUserEmail }: { currentUserEmail: 
             </h1>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-red-600/10 px-2.5 py-0.5 text-xs font-semibold text-red-700">
               <span className="h-1.5 w-1.5 rounded-full bg-red-600 animate-pulse" />
-              Restricted to Arindam Hari
+              Restricted to Arindam Hari &amp; Anish Bagchi
             </span>
           </div>
           <p className="mt-1 text-sm text-navy-600">
