@@ -134,7 +134,7 @@ export async function proxy(request: NextRequest) {
   // caller's direct reports, so letting them through exposes nothing.
   const isManagerPath = payload.role !== "client" && matchesPrefix(pathname, MANAGER_PATHS);
 
-  // Individual salary management is exclusively for Arindam Hari & Anish Bagchi regardless of app role.
+  // Individual salary management is exclusively for Arindam Hari regardless of his app role.
   const isSalaryPath =
     (pathname === "/admin/salaries" ||
       pathname.startsWith("/admin/salaries/") ||

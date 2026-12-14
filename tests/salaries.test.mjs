@@ -5,7 +5,6 @@ import {
   isSalaryManager,
   ARINDAM_HARI_EMAIL,
   ARINDAM_HARI_USER_ID,
-  ANISH_BAGCHI_EMAIL,
 } from "../src/lib/salary-auth-check.ts";
 import {
   cleanNumericCost,
@@ -37,23 +36,6 @@ test("1. Salary Authorization Guard - Strictly for Arindam Hari", () => {
     isSalaryManager({ email: "other@acceleronsolutions.io", userId: ARINDAM_HARI_USER_ID }),
     true,
     "Arindam Hari userId must be granted access"
-  );
-
-  // Anish Bagchi exact email, case-insensitive, and fullName
-  assert.equal(
-    isSalaryManager({ email: ANISH_BAGCHI_EMAIL }),
-    true,
-    "Anish Bagchi email must be granted access"
-  );
-  assert.equal(
-    isSalaryManager({ email: "  ANISH.BAGCHI@ACCELERONSOLUTIONS.IO  " }),
-    true,
-    "Anish Bagchi email should be case-insensitive"
-  );
-  assert.equal(
-    isSalaryManager({ email: "anish@acceleronsolutions.io", fullName: "Anish Bagchi" }),
-    true,
-    "Anish Bagchi fullName must be granted access"
   );
 
   // Other users must be strictly denied
