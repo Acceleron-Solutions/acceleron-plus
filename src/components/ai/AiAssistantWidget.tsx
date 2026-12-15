@@ -27,7 +27,7 @@ const SCOPE_META: Record<
       "Give me a profit & loss summary across all projects",
       "Suggest allocation % changes to improve margin on low-margin projects",
       "Which projects are delayed and have remaining unbilled balance?",
-      "Show me the database schema for projects and invoices",
+      "Give me a project report with PO details, status, and closing dates",
       "Where do I edit an invoice or download the Projects Report?",
     ],
   },

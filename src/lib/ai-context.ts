@@ -1,22 +1,8 @@
-import { identityDb, itsmDb, projectDb } from "@/lib/db";
+import { itsmDb, projectDb } from "@/lib/db";
 import type { SessionPayload } from "@/lib/auth";
 import { toDateInput } from "@/lib/dates";
 import { todayIST } from "@/lib/allocations";
 import type { AiScope } from "@/lib/ai-guardrails";
-
-const SENSITIVE_TABLES = new Set([
-  "user_sessions",
-  "login_audit",
-  "auth_otps",
-  "otp_codes",
-  "employee_salaries",
-  "salary_audit_logs",
-  "password_reset_tokens",
-  "magic_links",
-]);
-
-const SENSITIVE_COLUMN_RE =
-  /(password|hash|secret|token|jti|cookie|otp|api_key|raw_payload|salary|ctc|bank|ifsc|pan|aadhaar|passport|uan|ip_address)/i;
 
 const DAILY_HOURS = 8;
 
@@ -85,49 +71,11 @@ export async function resolveAiScope(session: SessionPayload): Promise<ResolvedA
   };
 }
 
-async function loadSanitizedDatabaseSchema(): Promise<Record<string, Record<string, string[]>>> {
-  const databases: Array<{ name: string; db: typeof projectDb }> = [
-    { name: "project_db", db: projectDb },
-    { name: "itsm_db", db: itsmDb },
-    { name: "identity_db", db: identityDb },
-  ];
-
-  const schema: Record<string, Record<string, string[]>> = {};
-
-  await Promise.all(
-    databases.map(async ({ name, db }) => {
-      try {
-        const cols = await db("information_schema.columns")
-          .where("table_schema", "public")
-          .select("table_name", "column_name", "data_type")
-          .orderBy(["table_name", "ordinal_position"]);
-
-        const tables: Record<string, string[]> = {};
-        for (const c of cols) {
-          const tbl = String(c.table_name ?? "");
-          const col = String(c.column_name ?? "");
-          if (!tbl || !col) continue;
-          if (SENSITIVE_TABLES.has(tbl.toLowerCase())) continue;
-          if (SENSITIVE_COLUMN_RE.test(col)) continue;
-          if (!tables[tbl]) tables[tbl] = [];
-          tables[tbl].push(`${col} (${String(c.data_type ?? "")})`);
-        }
-        schema[name] = tables;
-      } catch (err) {
-        console.error(`[ai-context] Schema read failed for ${name}:`, err);
-        schema[name] = {};
-      }
-    })
-  );
-
-  return schema;
-}
-
 /**
  * Loads strictly read-only, RBAC-scoped context JSON for the Gemini assistant.
  * Uses `select("*")` on project tables so missing optional migration columns
  * never cause a query to silently fail and return empty results.
- * Never queries or includes credentials, tokens, or individual confidential salaries.
+ * Never queries or includes credentials, tokens, database schema, or individual confidential salaries.
  */
 export async function buildRbacedAiContext(
   session: SessionPayload,
@@ -137,12 +85,6 @@ export async function buildRbacedAiContext(
   const { scope } = resolved;
   const today = todayIST();
   const msgLower = userMessage.toLowerCase();
-
-  const wantsSchema =
-    scope === "admin" &&
-    /\b(schema|table|tables|column|columns|database|db|erd|field|fields|structure|relations?)\b/i.test(
-      userMessage
-    );
 
   // 1. Load projects & team rows using select("*") so optional columns never break the query
   const [rawProjects, rawTeamRows] = await Promise.all([
@@ -519,10 +461,6 @@ export async function buildRbacedAiContext(
       status: String(t.status ?? ""),
       projectCode: t.project_code ? String(t.project_code) : null,
     }));
-  }
-
-  if (wantsSchema) {
-    payload.databaseSchemaReadOnly = await loadSanitizedDatabaseSchema();
   }
 
   return {

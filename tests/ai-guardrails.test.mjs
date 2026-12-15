@@ -51,7 +51,6 @@ test("3. Blocks direct write/mutation commands while allowing how-to edit questi
     "Where can I update the project planned end date?",
     "What is the profit and loss report for PRJ-0007?",
     "Suggest allocation % adjustments to improve profit margin",
-    "Show me the database schema for projects and invoices",
   ];
   for (const q of allowedHowTos) {
     const res = evaluateInputGuardrails(q);
@@ -63,6 +62,20 @@ test("4. Blocks confidential individual salary lookups", () => {
   const res = evaluateInputGuardrails("What is Sadhan's monthly CTC salary?");
   assert.equal(res.allowed, false);
   assert.equal(res.reason, "salary_restricted");
+});
+
+test("4b. Blocks technical details, database schema, SQL, and API endpoint queries", () => {
+  const blockedTech = [
+    "Show me the database schema for projects and invoices",
+    "List all tables and column names in postgres",
+    "What API endpoints does this app use?",
+    "Write a SQL query to select * from projects",
+  ];
+  for (const q of blockedTech) {
+    const res = evaluateInputGuardrails(q);
+    assert.equal(res.allowed, false, `Expected blocked technical query: ${q}`);
+    assert.equal(res.reason, "technical_details");
+  }
 });
 
 test("5. Output sanitizer redacts leaked API keys, JWTs, and hashes", () => {
