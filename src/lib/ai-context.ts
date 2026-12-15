@@ -181,11 +181,19 @@ export async function buildRbacedAiContext(
           .select("*")
           .catch(() => [] as Record<string, unknown>[])
       : Promise.resolve([] as Record<string, unknown>[]),
-    canSeeCosting && visibleProjectIds.length > 0
-      ? projectDb("timesheets")
+    visibleProjectIds.length > 0
+      ? projectDb("project_timesheets")
           .whereIn("project_id", visibleProjectIds)
-          .select("project_id", "user_id", "hours_logged", "status")
-          .catch(() => [] as Record<string, unknown>[])
+          .modify((qb) => {
+            if (scope === "member") {
+              qb.where("user_id", session.userId);
+            }
+          })
+          .select("project_id", "user_id", "hours_logged", "status", "log_date")
+          .catch((err) => {
+            console.error("[ai-context] Failed to load project_timesheets:", err);
+            return [] as Record<string, unknown>[];
+          })
       : Promise.resolve([] as Record<string, unknown>[]),
     itsmDb("tickets")
       .where(function () {
@@ -258,19 +266,28 @@ export async function buildRbacedAiContext(
   }
 
   const hoursByProj = new Map<string, number>();
+  const hoursByProjUser = new Map<string, number>();
   const actualManpowerByProj = new Map<string, number>();
+  let myTotalLoggedHours = 0;
   for (const ts of timesheetRows) {
     const st = String(ts.status ?? "").toLowerCase();
-    if (st === "rejected" || st === "draft") continue;
+    if (st === "rejected") continue;
     const pid = String(ts.project_id ?? "");
     const uid = String(ts.user_id ?? "");
     const hrs = Number(ts.hours_logged ?? 0);
     if (!Number.isFinite(hrs) || hrs <= 0) continue;
     hoursByProj.set(pid, round2((hoursByProj.get(pid) ?? 0) + hrs));
-    const dailyRate = memberDailyCost.get(`${pid}:${uid}`) ?? 0;
-    if (dailyRate > 0) {
-      const cost = (hrs / DAILY_HOURS) * dailyRate;
-      actualManpowerByProj.set(pid, round2((actualManpowerByProj.get(pid) ?? 0) + cost));
+    if (uid) {
+      const key = `${pid}:${uid}`;
+      hoursByProjUser.set(key, round2((hoursByProjUser.get(key) ?? 0) + hrs));
+      if (uid === session.userId) {
+        myTotalLoggedHours = round2(myTotalLoggedHours + hrs);
+      }
+      const dailyRate = memberDailyCost.get(key) ?? 0;
+      if (dailyRate > 0) {
+        const cost = (hrs / DAILY_HOURS) * dailyRate;
+        actualManpowerByProj.set(pid, round2((actualManpowerByProj.get(pid) ?? 0) + cost));
+      }
     }
   }
 
@@ -360,6 +377,7 @@ export async function buildRbacedAiContext(
           role: String(m.role_in_project || "Member"),
           allocationPct: Number(m.allocation_percent ?? 0),
           plannedDays: Number(m.planned_days ?? 0),
+          loggedHours: hoursByProjUser.get(`${pid}:${String(m.user_id ?? "")}`) ?? 0,
           plannedCostInr: round2(Number(m.planned_cost_inr ?? 0)),
           startDate: toDateInput(m.start_date as string | Date | null) || null,
           endDate: toDateInput(m.end_date as string | Date | null) || null,
@@ -373,6 +391,7 @@ export async function buildRbacedAiContext(
         base.myRole = String(myAlloc.role_in_project || "Member");
         base.myAllocationPct = Number(myAlloc.allocation_percent ?? 0);
       }
+      base.myLoggedHours = hoursByProjUser.get(`${pid}:${session.userId}`) ?? 0;
     }
 
     return { pid, base };
@@ -425,6 +444,9 @@ export async function buildRbacedAiContext(
       );
       portfolioSummary.totalPlannedCostInr = totalPlannedCost;
       portfolioSummary.totalActualCostInr = totalActualCost;
+      portfolioSummary.totalLoggedHours = round2(
+        financialProjects.reduce((acc, p) => acc + Number(p.loggedHours ?? 0), 0)
+      );
       portfolioSummary.totalPlannedMarginInr = round2(totalOrderValue - totalPlannedCost);
       portfolioSummary.totalActualMarginInr = round2(totalOrderValue - totalActualCost);
       portfolioSummary.avgPlannedMarginPct =
@@ -451,6 +473,10 @@ export async function buildRbacedAiContext(
       issueDate: toDateInput(i.issue_date as string | Date | null) || null,
       dueDate: toDateInput(i.due_date as string | Date | null) || null,
     }));
+  }
+
+  if (scope === "member") {
+    payload.myTotalLoggedHours = myTotalLoggedHours;
   }
 
   if (myTickets.length > 0) {
