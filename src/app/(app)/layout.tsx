@@ -9,6 +9,8 @@ import { MobileNavProvider } from "./MobileNavProvider";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { GuideProvider } from "@/components/guide/GuideProvider";
+import { AiAssistantWidget } from "@/components/ai/AiAssistantWidget";
+import type { AiScope } from "@/lib/ai-guardrails";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const user = await getCurrentUser();
@@ -40,6 +42,23 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     showApprovals = true;
   }
 
+  const allRoleCodes = [appRole, ...(user.roles?.map((r) => deriveAppRole(r.code)) || [])];
+  const aiScope: AiScope = allRoleCodes.includes("admin")
+    ? "admin"
+    : allRoleCodes.includes("finance")
+      ? "finance"
+      : allRoleCodes.includes("pm") || hasManagedProjects
+        ? "pm"
+        : "member";
+  const aiRoleLabel =
+    aiScope === "admin"
+      ? "Administrator"
+      : aiScope === "finance"
+        ? "Finance & Accounts"
+        : aiScope === "pm"
+          ? "Project Manager"
+          : user.role?.name || "Team Member";
+
   return (
     <GuideProvider>
       <MobileNavProvider>
@@ -61,6 +80,11 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             </main>
           </div>
         </div>
+        <AiAssistantWidget
+          userScope={aiScope}
+          roleLabel={aiRoleLabel}
+          userName={user.fullName || user.email}
+        />
       </MobileNavProvider>
     </GuideProvider>
   );
