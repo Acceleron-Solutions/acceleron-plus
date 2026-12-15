@@ -18,6 +18,8 @@ const SENSITIVE_TABLES = new Set([
 const SENSITIVE_COLUMN_RE =
   /(password|hash|secret|token|jti|cookie|otp|api_key|raw_payload|salary|ctc|bank|ifsc|pan|aadhaar|passport|uan|ip_address)/i;
 
+const DAILY_HOURS = 8;
+
 function round2(n: number): number {
   return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
 }
@@ -47,7 +49,6 @@ export async function resolveAiScope(session: SessionPayload): Promise<ResolvedA
   if (!hasPmRole) {
     const managed = await projectDb("projects")
       .where("project_manager_user_id", session.userId)
-      .whereNull("scrapped_at")
       .first("id")
       .catch(() => null);
     if (managed) {
@@ -112,7 +113,8 @@ async function loadSanitizedDatabaseSchema(): Promise<Record<string, Record<stri
           tables[tbl].push(`${col} (${String(c.data_type ?? "")})`);
         }
         schema[name] = tables;
-      } catch {
+      } catch (err) {
+        console.error(`[ai-context] Schema read failed for ${name}:`, err);
         schema[name] = {};
       }
     })
@@ -123,6 +125,8 @@ async function loadSanitizedDatabaseSchema(): Promise<Record<string, Record<stri
 
 /**
  * Loads strictly read-only, RBAC-scoped context JSON for the Gemini assistant.
+ * Uses `select("*")` on project tables so missing optional migration columns
+ * never cause a query to silently fail and return empty results.
  * Never queries or includes credentials, tokens, or individual confidential salaries.
  */
 export async function buildRbacedAiContext(
@@ -140,51 +144,27 @@ export async function buildRbacedAiContext(
       userMessage
     );
 
-  // 1. Load projects strictly scoped to RBAC
-  const allProjects = await projectDb("projects")
-    .whereNull("scrapped_at")
-    .select(
-      "id",
-      "code",
-      "name",
-      "client_company_name",
-      "status",
-      "category",
-      "project_type",
-      "po_details",
-      "zoho_sales_order_ref",
-      "budget_inr",
-      "cr_value_inr",
-      "target_margin_percent",
-      "invoiced_amount",
-      "balance_amount",
-      "currency",
-      "start_date",
-      "planned_end_date",
-      "actual_end_date",
-      "project_manager_user_id",
-      "delivery_manager_user_id"
-    )
-    .orderBy("code", "asc")
-    .catch(() => [] as Record<string, unknown>[]);
+  // 1. Load projects & team rows using select("*") so optional columns never break the query
+  const [rawProjects, rawTeamRows] = await Promise.all([
+    projectDb("projects")
+      .select("*")
+      .orderBy("code", "asc")
+      .catch((err) => {
+        console.error("[ai-context] Failed to load projects:", err);
+        return [] as Record<string, unknown>[];
+      }),
+    projectDb("project_team_members")
+      .select("*")
+      .catch((err) => {
+        console.error("[ai-context] Failed to load project_team_members:", err);
+        return [] as Record<string, unknown>[];
+      }),
+  ]);
 
-  const allTeamRows = await projectDb("project_team_members")
-    .where(function () {
-      this.where("is_active", true).orWhereNull("is_active");
-    })
-    .select(
-      "project_id",
-      "user_id",
-      "user_name",
-      "role_in_project",
-      "member_type",
-      "allocation_percent",
-      "planned_days",
-      "planned_cost_inr",
-      "start_date",
-      "end_date"
-    )
-    .catch(() => [] as Record<string, unknown>[]);
+  const allProjects = rawProjects.filter(
+    (p) => !p.scrapped_at && String(p.status ?? "").toLowerCase() !== "scrapped"
+  );
+  const allTeamRows = rawTeamRows.filter((t) => t.is_active !== false);
 
   // Identify which projects this user is allowed to see & which they manage
   const userAllocatedProjectIds = new Set<string>();
@@ -232,53 +212,37 @@ export async function buildRbacedAiContext(
   const canSeeCosting = scope === "admin" || scope === "pm";
 
   // 2. Load financial / billing / costing aggregates only if authorized
-  const [invoices, salesOrders, costItems, timesheetAgg, myTickets] = await Promise.all([
+  const [invoices, salesOrders, costItems, timesheetRows, myTickets] = await Promise.all([
     canSeeAnyFinancials && visibleProjectIds.length > 0
       ? projectDb("invoices")
           .whereIn("project_id", visibleProjectIds)
-          .whereNot("status", "cancelled")
-          .select(
-            "project_id",
-            "invoice_number",
-            "client_name",
-            "amount_inr",
-            "tax_amount_inr",
-            "total_amount_inr",
-            "status",
-            "issue_date",
-            "due_date"
-          )
+          .select("*")
           .orderBy("issue_date", "desc")
-          .limit(150)
-          .catch(() => [] as Record<string, unknown>[])
+          .limit(200)
+          .catch((err) => {
+            console.error("[ai-context] Failed to load invoices:", err);
+            return [] as Record<string, unknown>[];
+          })
       : Promise.resolve([] as Record<string, unknown>[]),
     canSeeAnyFinancials && visibleProjectIds.length > 0
       ? projectDb("sales_orders")
           .whereIn("project_id", visibleProjectIds)
-          .select(
-            "project_id",
-            "sales_order_number",
-            "purchase_order",
-            "order_status",
-            "amount",
-            "invoiced_amount",
-            "balance_amount"
-          )
-          .catch(() => [] as Record<string, unknown>[])
+          .select("*")
+          .catch((err) => {
+            console.error("[ai-context] Failed to load sales_orders:", err);
+            return [] as Record<string, unknown>[];
+          })
       : Promise.resolve([] as Record<string, unknown>[]),
     canSeeCosting && visibleProjectIds.length > 0
       ? projectDb("project_cost_items")
           .whereIn("project_id", visibleProjectIds)
-          .select("project_id", "planned_amount_inr", "actual_amount_inr")
+          .select("*")
           .catch(() => [] as Record<string, unknown>[])
       : Promise.resolve([] as Record<string, unknown>[]),
     canSeeCosting && visibleProjectIds.length > 0
       ? projectDb("timesheets")
           .whereIn("project_id", visibleProjectIds)
-          .whereIn("status", ["approved", "submitted"])
-          .groupBy("project_id")
-          .select("project_id")
-          .sum({ total_hours: "hours" })
+          .select("project_id", "user_id", "hours_logged", "status")
           .catch(() => [] as Record<string, unknown>[])
       : Promise.resolve([] as Record<string, unknown>[]),
     itsmDb("tickets")
@@ -293,38 +257,53 @@ export async function buildRbacedAiContext(
       .catch(() => [] as Record<string, unknown>[]),
   ]);
 
-  // Index aggregates per project
+  // Index invoices per project (excluding cancelled)
+  const activeInvoices = invoices.filter(
+    (i) => String(i.status ?? "").toLowerCase() !== "cancelled"
+  );
   const invAggByProj = new Map<string, { count: number; netInvoiced: number; paidTotal: number }>();
-  for (const inv of invoices) {
+  for (const inv of activeInvoices) {
     const pid = String(inv.project_id ?? "");
     const cur = invAggByProj.get(pid) ?? { count: 0, netInvoiced: 0, paidTotal: 0 };
     cur.count += 1;
     cur.netInvoiced += Number(inv.amount_inr ?? 0);
-    if (inv.status === "paid") cur.paidTotal += Number(inv.total_amount_inr ?? 0);
+    if (String(inv.status ?? "").toLowerCase() === "paid") {
+      cur.paidTotal += Number(inv.total_amount_inr ?? 0);
+    }
     invAggByProj.set(pid, cur);
   }
 
-  const soAggByProj = new Map<string, { soNums: string[]; poNums: string[]; soInvoiced: number }>();
+  const soAggByProj = new Map<string, { soNums: string[]; poNums: string[]; soInvoiced: number; soAmount: number }>();
   for (const so of salesOrders) {
     const pid = String(so.project_id ?? "");
-    const cur = soAggByProj.get(pid) ?? { soNums: [], poNums: [], soInvoiced: 0 };
+    const cur = soAggByProj.get(pid) ?? { soNums: [], poNums: [], soInvoiced: 0, soAmount: 0 };
     if (so.sales_order_number && !cur.soNums.includes(String(so.sales_order_number))) {
       cur.soNums.push(String(so.sales_order_number));
     }
     if (so.purchase_order && !cur.poNums.includes(String(so.purchase_order))) {
       cur.poNums.push(String(so.purchase_order));
     }
+    cur.soAmount += Number(so.amount ?? 0);
     cur.soInvoiced += Number(so.invoiced_amount ?? 0);
     soAggByProj.set(pid, cur);
   }
 
   const teamByProj = new Map<string, Record<string, unknown>[]>();
+  const memberDailyCost = new Map<string, number>();
   for (const t of allTeamRows) {
     const pid = String(t.project_id ?? "");
     if (!visibleProjectIdSet.has(pid)) continue;
     const list = teamByProj.get(pid) ?? [];
     list.push(t);
     teamByProj.set(pid, list);
+    const uid = String(t.user_id ?? "");
+    if (uid) {
+      const rate =
+        t.custom_daily_cost_inr !== null && t.custom_daily_cost_inr !== undefined
+          ? Number(t.custom_daily_cost_inr)
+          : Number(t.daily_cost_inr ?? 0);
+      if (rate > 0) memberDailyCost.set(`${pid}:${uid}`, rate);
+    }
   }
 
   const nonManpowerByProj = new Map<string, { planned: number; actual: number }>();
@@ -337,8 +316,20 @@ export async function buildRbacedAiContext(
   }
 
   const hoursByProj = new Map<string, number>();
-  for (const ts of timesheetAgg) {
-    hoursByProj.set(String(ts.project_id ?? ""), round2(Number(ts.total_hours ?? 0)));
+  const actualManpowerByProj = new Map<string, number>();
+  for (const ts of timesheetRows) {
+    const st = String(ts.status ?? "").toLowerCase();
+    if (st === "rejected" || st === "draft") continue;
+    const pid = String(ts.project_id ?? "");
+    const uid = String(ts.user_id ?? "");
+    const hrs = Number(ts.hours_logged ?? 0);
+    if (!Number.isFinite(hrs) || hrs <= 0) continue;
+    hoursByProj.set(pid, round2((hoursByProj.get(pid) ?? 0) + hrs));
+    const dailyRate = memberDailyCost.get(`${pid}:${uid}`) ?? 0;
+    if (dailyRate > 0) {
+      const cost = (hrs / DAILY_HOURS) * dailyRate;
+      actualManpowerByProj.set(pid, round2((actualManpowerByProj.get(pid) ?? 0) + cost));
+    }
   }
 
   // Build project summaries strictly obeying RBAC
@@ -370,10 +361,12 @@ export async function buildRbacedAiContext(
       scope === "admin" || (scope === "pm" && userManagedProjectIds.has(pid));
 
     if (canSeeThisProjectFinancials) {
-      const orderValue = round2(Number(p.budget_inr ?? 0));
+      const soAgg = soAggByProj.get(pid) ?? { soNums: [], poNums: [], soInvoiced: 0, soAmount: 0 };
       const invAgg = invAggByProj.get(pid) ?? { count: 0, netInvoiced: 0, paidTotal: 0 };
-      const soAgg = soAggByProj.get(pid) ?? { soNums: [], poNums: [], soInvoiced: 0 };
-      const invoicedExclGst = round2(soAgg.soInvoiced + invAgg.netInvoiced);
+      const orderValue = round2(Number(p.budget_inr ?? soAgg.soAmount ?? 0));
+      const invoicedExclGst = round2(
+        Math.max(Number(p.invoiced_amount ?? 0), soAgg.soInvoiced + invAgg.netInvoiced)
+      );
       const remainingBalance = round2(orderValue - invoicedExclGst);
 
       base.poDetails = p.po_details || soAgg.poNums.join(", ") || null;
@@ -386,7 +379,7 @@ export async function buildRbacedAiContext(
     }
 
     if (canSeeThisProjectCosting) {
-      const orderValue = round2(Number(p.budget_inr ?? 0));
+      const orderValue = Number(base.orderValueExclGst ?? 0);
       const targetMarginPct =
         p.target_margin_percent !== null && p.target_margin_percent !== undefined
           ? Number(p.target_margin_percent)
@@ -396,14 +389,20 @@ export async function buildRbacedAiContext(
       const manpowerPlanned = team.reduce((acc, m) => acc + Number(m.planned_cost_inr ?? 0), 0);
       const nonMan = nonManpowerByProj.get(pid) ?? { planned: 0, actual: 0 };
       const plannedCost = round2(manpowerPlanned + nonMan.planned);
+      const actualCost = round2((actualManpowerByProj.get(pid) ?? 0) + nonMan.actual);
       const plannedMargin = round2(orderValue - plannedCost);
       const plannedMarginPct = orderValue > 0 ? round2((plannedMargin / orderValue) * 100) : null;
+      const actualMargin = round2(orderValue - actualCost);
+      const actualMarginPct = orderValue > 0 ? round2((actualMargin / orderValue) * 100) : null;
 
       base.targetMarginPct = targetMarginPct;
       base.targetCostInr = targetCost;
       base.plannedCostInr = plannedCost;
+      base.actualCostInr = actualCost;
       base.plannedMarginInr = plannedMargin;
       base.plannedMarginPct = plannedMarginPct;
+      base.actualMarginInr = actualMargin;
+      base.actualMarginPct = actualMarginPct;
       base.loggedHours = hoursByProj.get(pid) ?? 0;
 
       // Include team allocation breakdown for mentioned projects or projects over target cost / low margin
@@ -411,7 +410,7 @@ export async function buildRbacedAiContext(
         mentionedProjectIds.has(pid) ||
         (targetCost !== null && plannedCost > targetCost) ||
         (plannedMarginPct !== null && plannedMarginPct < 20) ||
-        visibleProjects.length <= 8;
+        visibleProjects.length <= 10;
 
       if (needsTeamBreakdown && team.length > 0) {
         base.teamAllocations = team.slice(0, 20).map((m) => ({
@@ -434,19 +433,29 @@ export async function buildRbacedAiContext(
       }
     }
 
-    return base;
+    return { pid, base };
   });
 
-  // Portfolio-level KPI totals (only for authorized scopes)
+  // Sort: mentioned projects first, then by order value desc so top projects are never truncated
+  projectSummaries.sort((a, b) => {
+    const aM = mentionedProjectIds.has(a.pid) ? 1 : 0;
+    const bM = mentionedProjectIds.has(b.pid) ? 1 : 0;
+    if (aM !== bM) return bM - aM;
+    return Number(b.base.orderValueExclGst ?? 0) - Number(a.base.orderValueExclGst ?? 0);
+  });
+
+  const allSummaries = projectSummaries.map((x) => x.base);
+
+  // Portfolio-level KPI totals (computed over ALL accessible projects, not just the sliced list)
   const payload: Record<string, unknown> = {
     asOfDate: today,
     userScope: scope,
-    totalAccessibleProjects: projectSummaries.length,
-    projects: projectSummaries.slice(0, 80),
+    totalAccessibleProjects: allSummaries.length,
+    projects: allSummaries.slice(0, 120),
   };
 
   if (scope === "admin" || scope === "finance" || scope === "pm") {
-    const financialProjects = projectSummaries.filter((p) => p.orderValueExclGst !== undefined);
+    const financialProjects = allSummaries.filter((p) => p.orderValueExclGst !== undefined);
     const totalOrderValue = round2(
       financialProjects.reduce((acc, p) => acc + Number(p.orderValueExclGst ?? 0), 0)
     );
@@ -460,27 +469,34 @@ export async function buildRbacedAiContext(
       totalOrderValueExclGst: totalOrderValue,
       totalInvoicedExclGst: totalInvoiced,
       totalRemainingBalance: totalRemaining,
-      delayedProjectsCount: projectSummaries.filter((p) => p.scheduleHealth === "Delayed").length,
-      closedProjectsCount: projectSummaries.filter((p) => p.scheduleHealth === "Closed").length,
+      delayedProjectsCount: allSummaries.filter((p) => p.scheduleHealth === "Delayed").length,
+      closedProjectsCount: allSummaries.filter((p) => p.scheduleHealth === "Closed").length,
+      activeProjectsCount: allSummaries.filter((p) => String(p.status ?? "").toLowerCase() === "active").length,
     };
 
     if (canSeeCosting) {
       const totalPlannedCost = round2(
         financialProjects.reduce((acc, p) => acc + Number(p.plannedCostInr ?? 0), 0)
       );
+      const totalActualCost = round2(
+        financialProjects.reduce((acc, p) => acc + Number(p.actualCostInr ?? 0), 0)
+      );
       portfolioSummary.totalPlannedCostInr = totalPlannedCost;
+      portfolioSummary.totalActualCostInr = totalActualCost;
       portfolioSummary.totalPlannedMarginInr = round2(totalOrderValue - totalPlannedCost);
+      portfolioSummary.totalActualMarginInr = round2(totalOrderValue - totalActualCost);
       portfolioSummary.avgPlannedMarginPct =
         totalOrderValue > 0 ? round2(((totalOrderValue - totalPlannedCost) / totalOrderValue) * 100) : 0;
+      portfolioSummary.avgActualMarginPct =
+        totalOrderValue > 0 ? round2(((totalOrderValue - totalActualCost) / totalOrderValue) * 100) : 0;
     }
 
     payload.portfolioSummary = portfolioSummary;
 
-    // Recent invoices for mentioned projects (or top 25 recent)
     const relevantInvoices =
       mentionedProjectIds.size > 0
-        ? invoices.filter((i) => mentionedProjectIds.has(String(i.project_id ?? "")))
-        : invoices.slice(0, 25);
+        ? activeInvoices.filter((i) => mentionedProjectIds.has(String(i.project_id ?? "")))
+        : activeInvoices.slice(0, 30);
     const projCodeById = new Map(visibleProjects.map((p) => [String(p.id), String(p.code ?? "")]));
     payload.recentInvoices = relevantInvoices.map((i) => ({
       invoiceNumber: String(i.invoice_number ?? ""),
