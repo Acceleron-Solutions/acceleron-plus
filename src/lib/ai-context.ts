@@ -152,6 +152,24 @@ export async function buildRbacedAiContext(
 
   const canSeeAnyFinancials = scope === "admin" || scope === "finance" || scope === "pm";
   const canSeeCosting = scope === "admin" || scope === "pm";
+  const wantsAllocations =
+    /\b(allocat|resource|utilis|utiliz|bench|team|staff|member|who\s+is\s+on|over.?alloc|under.?alloc|profit|margin|optimi|headcount|workload)\b/i.test(
+      userMessage
+    );
+
+  // Also match projects by significant words (>= 4 chars) in the user message
+  const msgWords = msgLower
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !["show", "what", "give", "tell", "project", "projects", "report", "allocation", "allocations", "hours", "profit", "loss", "margin", "status", "details", "balance", "invoice", "invoices"].includes(w));
+  if (msgWords.length > 0) {
+    for (const p of visibleProjects) {
+      const name = String(p.name ?? "").toLowerCase();
+      const client = String(p.client_company_name ?? "").toLowerCase();
+      if (msgWords.some((w) => name.includes(w) || client.includes(w))) {
+        mentionedProjectIds.add(String(p.id));
+      }
+    }
+  }
 
   // 2. Load financial / billing / costing aggregates only if authorized
   const [invoices, salesOrders, costItems, timesheetRows, myTickets] = await Promise.all([
@@ -364,15 +382,16 @@ export async function buildRbacedAiContext(
       base.actualMarginPct = actualMarginPct;
       base.loggedHours = hoursByProj.get(pid) ?? 0;
 
-      // Include team allocation breakdown for mentioned projects or projects over target cost / low margin
+      // Include team allocation breakdown for mentioned projects, allocation/profit queries, or low-margin projects
       const needsTeamBreakdown =
         mentionedProjectIds.has(pid) ||
+        wantsAllocations ||
         (targetCost !== null && plannedCost > targetCost) ||
         (plannedMarginPct !== null && plannedMarginPct < 20) ||
-        visibleProjects.length <= 10;
+        visibleProjects.length <= 15;
 
       if (needsTeamBreakdown && team.length > 0) {
-        base.teamAllocations = team.slice(0, 20).map((m) => ({
+        base.teamAllocations = team.slice(0, 25).map((m) => ({
           member: String(m.user_name || "Resource"),
           role: String(m.role_in_project || "Member"),
           allocationPct: Number(m.allocation_percent ?? 0),
@@ -477,6 +496,132 @@ export async function buildRbacedAiContext(
 
   if (scope === "member") {
     payload.myTotalLoggedHours = myTotalLoggedHours;
+  }
+
+  // Employee-level resource allocations summary (for Admin across all projects, and PM across their authorized projects)
+  if (canSeeCosting) {
+    const projMetaById = new Map(
+      visibleProjects.map((p) => [
+        String(p.id),
+        {
+          code: String(p.code ?? ""),
+          name: String(p.name ?? ""),
+          status: String(p.status ?? "active").toLowerCase(),
+          startDate: toDateInput(p.start_date as string | Date | null) || null,
+          plannedEnd: toDateInput(p.planned_end_date as string | Date | null) || null,
+        },
+      ])
+    );
+
+    interface EmpAllocAgg {
+      name: string;
+      employeeId: string | null;
+      currentAllocationPct: number;
+      currentProjects: Array<{
+        code: string;
+        name: string;
+        role: string;
+        allocationPct: number;
+        startDate: string | null;
+        endDate: string | null;
+      }>;
+      otherProjectsCount: number;
+    }
+
+    const empMap = new Map<string, EmpAllocAgg>();
+    for (const t of allTeamRows) {
+      const pid = String(t.project_id ?? "");
+      const proj = projMetaById.get(pid);
+      if (!proj) continue;
+
+      const empKey = String(t.employee_id || t.user_id || t.user_name || "").trim();
+      if (!empKey) continue;
+      const empName = String(t.user_name || "Resource").trim();
+
+      let agg = empMap.get(empKey);
+      if (!agg) {
+        agg = {
+          name: empName,
+          employeeId: t.employee_id ? String(t.employee_id) : null,
+          currentAllocationPct: 0,
+          currentProjects: [],
+          otherProjectsCount: 0,
+        };
+        empMap.set(empKey, agg);
+      }
+
+      const isClosedProj = ["closed", "completed", "cancelled", "scrapped"].includes(proj.status);
+      const mStart = toDateInput(t.start_date as string | Date | null) || proj.startDate;
+      const mEnd = toDateInput(t.end_date as string | Date | null) || proj.plannedEnd;
+      const isCurrentToday =
+        !isClosedProj &&
+        (!mStart || mStart <= today) &&
+        (!mEnd || mEnd >= today);
+
+      const pct = Number(t.allocation_percent ?? 0);
+      if (isCurrentToday) {
+        agg.currentAllocationPct = round2(agg.currentAllocationPct + pct);
+        agg.currentProjects.push({
+          code: proj.code,
+          name: proj.name,
+          role: String(t.role_in_project || "Member"),
+          allocationPct: pct,
+          startDate: mStart,
+          endDate: mEnd,
+        });
+      } else {
+        agg.otherProjectsCount += 1;
+      }
+    }
+
+    const allEmps = [...empMap.values()];
+    const overAllocated = allEmps.filter((e) => e.currentAllocationPct > 100);
+    const fullyUtilised = allEmps.filter((e) => e.currentAllocationPct === 100);
+    const partlyAllocated = allEmps.filter((e) => e.currentAllocationPct > 0 && e.currentAllocationPct < 100);
+    const benchOnTeam = allEmps.filter((e) => e.currentAllocationPct === 0);
+
+    payload.allocationOverview = {
+      asOfDate: today,
+      totalTrackedResources: allEmps.length,
+      overAllocatedCount: overAllocated.length,
+      fullyUtilisedCount: fullyUtilised.length,
+      partlyAllocatedCount: partlyAllocated.length,
+      zeroCurrentAllocationCount: benchOnTeam.length,
+    };
+
+    // Prioritize any employee whose name appears in the user's message, then highest allocation %
+    const mentionedEmps = allEmps.filter((e) => {
+      const lower = e.name.toLowerCase();
+      return (
+        msgLower.includes(lower) ||
+        lower.split(/\s+/).some((part) => part.length >= 4 && msgLower.includes(part))
+      );
+    });
+    const mentionedSet = new Set(mentionedEmps);
+    const sortedEmps = [
+      ...mentionedEmps,
+      ...allEmps
+        .filter((e) => !mentionedSet.has(e))
+        .sort((a, b) => b.currentAllocationPct - a.currentAllocationPct),
+    ];
+
+    if (wantsAllocations || mentionedEmps.length > 0) {
+      payload.resourceAllocations = sortedEmps.slice(0, 60).map((e) => ({
+        name: e.name,
+        employeeId: e.employeeId,
+        currentAllocationPct: e.currentAllocationPct,
+        status:
+          e.currentAllocationPct > 100
+            ? "Over-allocated"
+            : e.currentAllocationPct === 100
+              ? "Fully Utilised"
+              : e.currentAllocationPct > 0
+                ? "Partly Allocated"
+                : "Bench (0%)",
+        currentProjects: e.currentProjects,
+        otherPastOrUpcomingProjects: e.otherProjectsCount,
+      }));
+    }
   }
 
   if (myTickets.length > 0) {
