@@ -9,6 +9,7 @@
 export const ARINDAM_HARI_EMAIL = "arindam.hari@acceleronsolutions.io";
 export const ARINDAM_HARI_USER_ID = "560abeca-60b2-47f0-acfd-8b1fd04334eb";
 export const ARINDAM_HARI_EMP_ID = "411015";
+export const ANISH_BAGCHI_EMAIL = "anish.bagchi@acceleronsolutions.io";
 
 export function isSalaryManager(
   user: {
@@ -25,7 +26,7 @@ export function isSalaryManager(
   const userId = user.userId || user.id;
   const darwinboxRef = (user.darwinboxRef || "").trim();
 
-  // Primary check: Arindam Hari
+  // Authorized salary managers: Arindam Hari & Anish Bagchi
   if (
     email === ARINDAM_HARI_EMAIL ||
     email.startsWith("arindam.hari@") ||
@@ -33,7 +34,12 @@ export function isSalaryManager(
     userId === ARINDAM_HARI_USER_ID ||
     darwinboxRef === ARINDAM_HARI_EMP_ID ||
     fullName === "arindam hari" ||
-    (fullName.includes("arindam") && fullName.includes("hari"))
+    (fullName.includes("arindam") && fullName.includes("hari")) ||
+    email === ANISH_BAGCHI_EMAIL ||
+    email.startsWith("anish.bagchi@") ||
+    email.includes("anish.bagchi") ||
+    fullName === "anish bagchi" ||
+    (fullName.includes("anish") && fullName.includes("bagchi"))
   ) {
     return true;
   }
